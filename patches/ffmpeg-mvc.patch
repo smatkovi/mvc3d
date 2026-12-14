@@ -1,0 +1,670 @@
+diff --git a/configure b/configure
+index 33cd63d..c9189fd 100755
+--- a/configure
++++ b/configure
+@@ -227,6 +227,7 @@ External library support:
+   --enable-libcdio         enable audio CD grabbing with libcdio [no]
+   --enable-libcodec2       enable codec2 en/decoding using libcodec2 [no]
+   --enable-libdav1d        enable AV1 decoding via libdav1d [no]
++  --enable-libedge264      enable H.264/MVC 3D decoding via edge264 [no]
+   --enable-libdavs2        enable AVS2 decoding via libdavs2 [no]
+   --enable-libdc1394       enable IIDC-1394 grabbing using libdc1394
+                            and libraw1394 [no]
+@@ -2073,6 +2074,7 @@ EXTERNAL_LIBRARY_LIST="
+     libcaca
+     libcodec2
+     libdav1d
++    libedge264
+     libdc1394
+     libflite
+     libfontconfig
+@@ -3825,6 +3827,7 @@ libcodec2_decoder_deps="libcodec2"
+ libcodec2_encoder_deps="libcodec2"
+ libdav1d_decoder_deps="libdav1d"
+ libdav1d_decoder_select="itut_t35"
++libedge264_decoder_deps="libedge264"
+ libdavs2_decoder_deps="libdavs2"
+ libdavs2_decoder_select="avs2_parser"
+ libfdk_aac_decoder_deps="libfdk_aac"
+@@ -7313,6 +7316,7 @@ enabled libcaca           && require_pkg_config libcaca caca caca.h caca_create_
+ enabled libcodec2         && require libcodec2 codec2/codec2.h codec2_create -lcodec2
+ enabled libcurl           && check_pkg_config libcurl "libcurl >= 7.88.0" curl/curl.h curl_easy_init
+ enabled libdav1d          && require_pkg_config libdav1d "dav1d >= 1.0.0" "dav1d/dav1d.h" dav1d_version
++enabled libedge264        && require_pkg_config libedge264 edge264 edge264.h edge264_open
+ enabled libdavs2          && require_pkg_config libdavs2 "davs2 >= 1.6.0" davs2.h davs2_decoder_open
+ enabled libdc1394         && require_pkg_config libdc1394 libdc1394-2 dc1394/dc1394.h dc1394_new
+ enabled libdrm            && check_pkg_config libdrm libdrm xf86drm.h drmGetVersion
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index dfe5821..92d1c48 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1198,6 +1198,7 @@ OBJS-$(CONFIG_LIBASTCENC_DECODER)         += libastcdec.o
+ OBJS-$(CONFIG_LIBCODEC2_DECODER)          += libcodec2.o
+ OBJS-$(CONFIG_LIBCODEC2_ENCODER)          += libcodec2.o
+ OBJS-$(CONFIG_LIBDAV1D_DECODER)           += libdav1d.o av1_parse.o
++OBJS-$(CONFIG_LIBEDGE264_DECODER)         += libedge264.o
+ OBJS-$(CONFIG_LIBDAVS2_DECODER)           += libdavs2.o
+ OBJS-$(CONFIG_LIBFDK_AAC_DECODER)         += libfdk-aacdec.o
+ OBJS-$(CONFIG_LIBFDK_AAC_ENCODER)         += libfdk-aacenc.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index edbe44e..ca7980d 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -784,6 +784,7 @@ extern const FFCodec ff_libastcenc_decoder;
+ extern const FFCodec ff_libcodec2_encoder;
+ extern const FFCodec ff_libcodec2_decoder;
+ extern const FFCodec ff_libdav1d_decoder;
++extern const FFCodec ff_libedge264_decoder;
+ extern const FFCodec ff_libdavs2_decoder;
+ extern const FFCodec ff_libfdk_aac_encoder;
+ extern const FFCodec ff_libfdk_aac_decoder;
+diff --git a/libavcodec/libedge264.c b/libavcodec/libedge264.c
+new file mode 100644
+index 0000000..46c039c
+--- /dev/null
++++ b/libavcodec/libedge264.c
+@@ -0,0 +1,317 @@
++/*
++ * H.264 / H.264 MVC (Stereo High) decoding via edge264
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * Decoder wrapper around edge264. For MVC streams (Blu-ray 3D) both views are
++ * returned packed in one frame (side by side or top/bottom) together with
++ * AV_FRAME_DATA_STEREO3D side data, so the stereo3d filter can convert them.
++ *
++ * Input must be Annex B. For Blu-ray 3D, the dependent view (NAL 15/20) has to
++ * be in the same packet as its base view, see the mpegts "merge_mvc" option.
++ */
++
++#include <errno.h>
++#include <edge264.h>
++
++#include "libavutil/imgutils.h"
++#include "libavutil/opt.h"
++#include "libavutil/stereo3d.h"
++
++#include "avcodec.h"
++#include "codec_internal.h"
++#include "decode.h"
++
++enum {
++    LAYOUT_SBS,
++    LAYOUT_TAB,
++    LAYOUT_LEFT,
++    LAYOUT_RIGHT,
++};
++
++#define MAX_PTS 64
++
++typedef struct LibEdge264Context {
++    const AVClass *class;
++    Edge264Decoder *dec;
++
++    AVPacket *pkt;              ///< packet currently being fed
++    const uint8_t *nal;         ///< next NAL in pkt (after its start code), NULL if none
++    int draining;               ///< empty NAL sent to flush at EOF
++    int drained;
++
++    int64_t pts[MAX_PTS];       ///< pending input timestamps, frames take the smallest
++    int nb_pts;
++
++    int layout;
++    int threads;
++} LibEdge264Context;
++
++static void pts_push(LibEdge264Context *s, int64_t pts)
++{
++    if (pts == AV_NOPTS_VALUE)
++        return;
++    if (s->nb_pts == MAX_PTS) {     // should not happen; forget the oldest
++        memmove(s->pts, s->pts + 1, sizeof(*s->pts) * --s->nb_pts);
++    }
++    s->pts[s->nb_pts++] = pts;
++}
++
++static int64_t pts_pop_min(LibEdge264Context *s)
++{
++    int best = 0;
++    int64_t pts;
++    if (!s->nb_pts)
++        return AV_NOPTS_VALUE;
++    for (int i = 1; i < s->nb_pts; i++)
++        if (s->pts[i] < s->pts[best])
++            best = i;
++    pts = s->pts[best];
++    s->pts[best] = s->pts[--s->nb_pts];
++    return pts;
++}
++
++static void log_cb(void *ctx, const char *str)
++{
++    av_log(ctx, AV_LOG_DEBUG, "%s", str);
++}
++
++static av_cold int libedge264_init(AVCodecContext *avctx)
++{
++    LibEdge264Context *s = avctx->priv_data;
++    Edge264Settings set = { 0 };
++
++    av_log(avctx, AV_LOG_VERBOSE, "edge264 %s\n", edge264_version_string());
++
++    set.log_cb    = log_cb;
++    set.log_ctx   = avctx;
++    set.n_threads = s->threads;
++    if (s->threads != 1)   // NAL buffers are released right after edge264_decode_NAL() returns
++        av_log(avctx, AV_LOG_WARNING, "edge264_threads != 1 is experimental\n");
++
++    if (edge264_open(&s->dec, &set))
++        return AVERROR_EXTERNAL;
++    s->pkt = av_packet_alloc();
++    if (!s->pkt)
++        return AVERROR(ENOMEM);
++    return 0;
++}
++
++static void reset_input(LibEdge264Context *s)
++{
++    av_packet_unref(s->pkt);
++    s->nal      = NULL;
++    s->nb_pts   = 0;
++    s->draining = 0;
++    s->drained  = 0;
++}
++
++static av_cold void libedge264_flush(AVCodecContext *avctx)
++{
++    LibEdge264Context *s = avctx->priv_data;
++    Edge264Frame f;
++
++    edge264_flush(s->dec);
++    while (!edge264_get_frame(s->dec, &f, 0))
++        ;
++    reset_input(s);
++}
++
++static av_cold int libedge264_close(AVCodecContext *avctx)
++{
++    LibEdge264Context *s = avctx->priv_data;
++
++    if (s->dec)
++        edge264_close(&s->dec);
++    av_packet_free(&s->pkt);
++    return 0;
++}
++
++static void copy_plane(uint8_t *dst, ptrdiff_t dst_stride,
++                       const uint8_t *src, int src_stride, int w, int h)
++{
++    av_image_copy_plane(dst, dst_stride, src, src_stride, w, h);
++}
++
++static int output_frame(AVCodecContext *avctx, const Edge264Frame *f, AVFrame *frame)
++{
++    LibEdge264Context *s = avctx->priv_data;
++    int w = f->width_Y, h = f->height_Y;
++    int cw = f->width_C, ch = f->height_C;
++    int ow = w, oh = h, ret;
++    int mvc = !!f->samples_mvc[0];
++
++    if (f->bit_depth_Y != 8 || f->bit_depth_C != 8 || cw * 2 != w || ch * 2 != h) {
++        avpriv_report_missing_feature(avctx, "Bit depth %d / chroma format other than 8-bit 4:2:0",
++                                      f->bit_depth_Y);
++        return AVERROR_PATCHWELCOME;
++    }
++
++    if (s->layout == LAYOUT_SBS)
++        ow = 2 * w;
++    else if (s->layout == LAYOUT_TAB)
++        oh = 2 * h;
++
++    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++    ret = ff_set_dimensions(avctx, ow, oh);
++    if (ret < 0)
++        return ret;
++    ret = ff_get_buffer(avctx, frame, 0);
++    if (ret < 0)
++        return ret;
++
++    for (int p = 0; p < 3; p++) {
++        int pw = p ? cw : w, ph = p ? ch : h, stride = p ? f->stride_C : f->stride_Y;
++        const uint8_t *left  = f->samples[p];
++        const uint8_t *right = mvc ? f->samples_mvc[p] : left;   // 2D parts: repeat base view
++        uint8_t *dst = frame->data[p];
++        ptrdiff_t ls = frame->linesize[p];
++
++        switch (s->layout) {
++        case LAYOUT_SBS:
++            copy_plane(dst,      ls, left,  stride, pw, ph);
++            copy_plane(dst + pw, ls, right, stride, pw, ph);
++            break;
++        case LAYOUT_TAB:
++            copy_plane(dst,           ls, left,  stride, pw, ph);
++            copy_plane(dst + ph * ls, ls, right, stride, pw, ph);
++            break;
++        case LAYOUT_LEFT:
++            copy_plane(dst, ls, left, stride, pw, ph);
++            break;
++        case LAYOUT_RIGHT:
++            copy_plane(dst, ls, right, stride, pw, ph);
++            break;
++        }
++    }
++
++    if (s->layout == LAYOUT_SBS || s->layout == LAYOUT_TAB) {
++        AVStereo3D *stereo = av_stereo3d_create_side_data(frame);
++        if (!stereo)
++            return AVERROR(ENOMEM);
++        // also for 2D parts (both halves = base view), so the output layout stays constant
++        stereo->type = s->layout == LAYOUT_SBS ? AV_STEREO3D_SIDEBYSIDE : AV_STEREO3D_TOPBOTTOM;
++    }
++
++    frame->pts      = pts_pop_min(s);
++    frame->pkt_dts  = AV_NOPTS_VALUE;
++    frame->sample_aspect_ratio = (AVRational){ 1, 1 };
++    return 0;
++}
++
++static int libedge264_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    LibEdge264Context *s = avctx->priv_data;
++    Edge264Frame f;
++    int ret;
++
++    while (1) {
++        if (!edge264_get_frame(s->dec, &f, 0))
++            return output_frame(avctx, &f, frame);
++
++        if (s->drained)
++            return AVERROR_EOF;
++
++        if (s->draining) {
++            static const uint8_t empty[1];
++            ret = edge264_decode_NAL(s->dec, empty, empty, NULL, NULL);
++            if (ret != ENOBUFS)
++                s->drained = 1;
++            continue;
++        }
++
++        if (s->nal) {
++            const uint8_t *end  = s->pkt->data + s->pkt->size;
++            const uint8_t *next = edge264_find_start_code(s->nal, end, 0);
++
++            ret = edge264_decode_NAL(s->dec, s->nal, next, NULL, NULL);
++            if (ret == ENOBUFS) {
++                // decoder needs frames to be taken out first
++                if (!edge264_get_frame(s->dec, &f, 0))
++                    return output_frame(avctx, &f, frame);
++                av_log(avctx, AV_LOG_ERROR, "edge264 returned ENOBUFS without frames\n");
++                return AVERROR_BUG;
++            }
++            if (ret == EBADMSG)
++                av_log(avctx, AV_LOG_WARNING, "invalid NAL unit (type %d)\n", s->nal[0] & 31);
++            else if (ret == ENOMEM)
++                return AVERROR(ENOMEM);
++            s->nal = next < end ? next + 3 : NULL;
++            if (!s->nal)
++                av_packet_unref(s->pkt);
++            continue;
++        }
++
++        ret = ff_decode_get_packet(avctx, s->pkt);
++        if (ret == AVERROR_EOF) {
++            s->draining = 1;
++            continue;
++        }
++        if (ret < 0)
++            return ret;
++
++        {
++            const uint8_t *end = s->pkt->data + s->pkt->size;
++            const uint8_t *sc  = edge264_find_start_code(s->pkt->data, end, 0);
++            if (sc >= end) {
++                av_log(avctx, AV_LOG_ERROR, "packet without Annex B start code (avcC input is not supported)\n");
++                av_packet_unref(s->pkt);
++                return AVERROR_INVALIDDATA;
++            }
++            s->nal = sc + 3;
++            pts_push(s, s->pkt->pts);
++        }
++    }
++}
++
++#define OFFSET(x) offsetof(LibEdge264Context, x)
++#define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++static const AVOption libedge264_options[] = {
++    { "stereo_layout", "How to output the two views of MVC (3D) streams", OFFSET(layout), AV_OPT_TYPE_INT, { .i64 = LAYOUT_SBS }, 0, LAYOUT_RIGHT, VD, .unit = "layout" },
++        { "sbs",   "side by side, full resolution (left eye left)", 0, AV_OPT_TYPE_CONST, { .i64 = LAYOUT_SBS },   0, 0, VD, .unit = "layout" },
++        { "tab",   "top and bottom, full resolution (left eye top)", 0, AV_OPT_TYPE_CONST, { .i64 = LAYOUT_TAB },   0, 0, VD, .unit = "layout" },
++        { "left",  "base view only (2D)",                            0, AV_OPT_TYPE_CONST, { .i64 = LAYOUT_LEFT },  0, 0, VD, .unit = "layout" },
++        { "right", "second view only (2D)",                          0, AV_OPT_TYPE_CONST, { .i64 = LAYOUT_RIGHT }, 0, 0, VD, .unit = "layout" },
++    { "edge264_threads", "edge264 decoding threads (0 = auto; >1 may hang on flush in current edge264)", OFFSET(threads), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, 16, VD },
++    { NULL }
++};
++
++static const AVClass libedge264_class = {
++    .class_name = "libedge264",
++    .item_name  = av_default_item_name,
++    .option     = libedge264_options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
++const FFCodec ff_libedge264_decoder = {
++    .p.name         = "libedge264",
++    CODEC_LONG_NAME("edge264 H.264 / MVC 3D decoder"),
++    .p.type         = AVMEDIA_TYPE_VIDEO,
++    .p.id           = AV_CODEC_ID_H264,
++    .priv_data_size = sizeof(LibEdge264Context),
++    .init           = libedge264_init,
++    .close          = libedge264_close,
++    .flush          = libedge264_flush,
++    FF_CODEC_RECEIVE_FRAME_CB(libedge264_receive_frame),
++    .p.capabilities = AV_CODEC_CAP_DELAY,
++    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
++    .p.priv_class   = &libedge264_class,
++    .p.wrapper_name = "libedge264",
++};
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+index 8e6d175..f2f0bb6 100644
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -48,6 +48,9 @@
+ #include <iconv.h>
+ #endif
+ 
++#define MVC_QUEUE_SIZE 512
++#define MVC_MAX_WAIT   300   ///< base view packets held back while waiting for their dependent view
++
+ /* maximum size in which we look for synchronization if
+  * synchronization is lost */
+ #define MAX_RESYNC_SIZE 65536
+@@ -189,6 +192,14 @@ struct MpegTSContext {
+     int merge_pmt_versions;
+     int max_packet_size;
+ 
++    /* Blu-ray 3D: attach H.264 MVC dependent view packets to their base view */
++    int merge_mvc;
++    AVPacket *mvc_base[MVC_QUEUE_SIZE];
++    AVPacket *mvc_dep[MVC_QUEUE_SIZE];
++    int nb_mvc_base, nb_mvc_dep;
++    int64_t mvc_last_ts;
++    int mvc_eof;
++
+     int id;
+ 
+     /******************************************/
+@@ -229,6 +240,8 @@ static const AVOption options[] = {
+      {.i64 = 0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
+     {"merge_pmt_versions", "reuse streams when PMT's version/pids change", offsetof(MpegTSContext, merge_pmt_versions), AV_OPT_TYPE_BOOL,
+      {.i64 = 0}, 0, 1,  AV_OPT_FLAG_DECODING_PARAM },
++    {"merge_mvc", "append H.264 MVC dependent view (Blu-ray 3D, stream type 0x20) packets to the matching base view packets", offsetof(MpegTSContext, merge_mvc), AV_OPT_TYPE_BOOL,
++     {.i64 = 0}, 0, 1,  AV_OPT_FLAG_DECODING_PARAM },
+     {"skip_changes", "skip changing / adding streams / programs", offsetof(MpegTSContext, skip_changes), AV_OPT_TYPE_BOOL,
+      {.i64 = 0}, 0, 1, 0 },
+     {"skip_clear", "skip clearing programs", offsetof(MpegTSContext, skip_clear), AV_OPT_TYPE_BOOL,
+@@ -1297,9 +1310,12 @@ static int mpegts_push_data(MpegTSFilter *filter,
+                     pes->stream_id = pes->header[3];
+                     av_log(pes->stream, AV_LOG_TRACE, "pid=%x stream_id=%#x\n", pes->pid, pes->stream_id);
+ 
++                    /* with merge_mvc, the MVC dependent view is needed for the base
++                     * view even if its own stream is not selected */
+                     if ((pes->st && pes->st->discard == AVDISCARD_ALL &&
+                          (!pes->sub_st ||
+-                          pes->sub_st->discard == AVDISCARD_ALL)) ||
++                          pes->sub_st->discard == AVDISCARD_ALL) &&
++                         !(ts->merge_mvc && pes->stream_type == STREAM_TYPE_VIDEO_MVC)) ||
+                         pes->stream_id == STREAM_ID_PADDING_STREAM)
+                         goto skip;
+ 
+@@ -3582,6 +3598,7 @@ static int mpegts_read_header(AVFormatContext *s)
+     AVIOContext *pb   = s->pb;
+     int64_t pos, probesize = s->probesize;
+     int64_t seekback = FFMAX(s->probesize, (int64_t)ts->resync_size + PROBE_PACKET_MAX_BUF);
++    ts->mvc_last_ts = AV_NOPTS_VALUE;
+ 
+     if (ffio_ensure_seekback(pb, seekback) < 0)
+         av_log(s, AV_LOG_WARNING, "Failed to allocate buffers for seekback\n");
+@@ -3725,7 +3742,7 @@ static int mpegts_raw_read_packet(AVFormatContext *s, AVPacket *pkt)
+     return 0;
+ }
+ 
+-static int mpegts_read_packet(AVFormatContext *s, AVPacket *pkt)
++static int mpegts_read_packet_raw(AVFormatContext *s, AVPacket *pkt)
+ {
+     MpegTSContext *ts = s->priv_data;
+     int ret, i;
+@@ -3755,11 +3772,209 @@ static int mpegts_read_packet(AVFormatContext *s, AVPacket *pkt)
+     return ret;
+ }
+ 
++static int mvc_is_dep(AVFormatContext *s, const AVStream *st)
++{
++    MpegTSContext *ts = s->priv_data;
++    const MpegTSFilter *f;
++    const PESContext *pes;
++
++    if (st->codecpar->codec_id != AV_CODEC_ID_H264 || st->id < 0 || st->id >= NB_PID_MAX)
++        return 0;
++    /* codec_tag holds the HDMV registration descriptor, so look at the PMT stream type */
++    f = ts->pids[st->id];
++    if (!f || f->type != MPEGTS_PES)
++        return 0;
++    pes = f->u.pes_filter.opaque;
++    return pes && pes->stream_type == STREAM_TYPE_VIDEO_MVC;
++}
++
++/** index of the base view stream if the file contains an MVC dependent view, else -1 */
++static int mvc_base_index(AVFormatContext *s)
++{
++    int base = -1, has_dep = 0;
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        AVStream *st = s->streams[i];
++        if (mvc_is_dep(s, st)) {
++            has_dep = 1;
++            /* its packets end up in the base view stream: never select it on its own */
++            st->disposition |= AV_DISPOSITION_DEPENDENT;
++            st->disposition &= ~AV_DISPOSITION_DEFAULT;
++        } else if (base < 0 && st->codecpar->codec_id == AV_CODEC_ID_H264)
++            base = i;
++    }
++    if (has_dep && base >= 0)
++        s->streams[base]->disposition |= AV_DISPOSITION_DEFAULT;
++    return has_dep ? base : -1;
++}
++
++static void mvc_queue_remove(AVPacket **q, int *n, int i)
++{
++    av_packet_free(&q[i]);
++    memmove(q + i, q + i + 1, (--*n - i) * sizeof(*q));
++}
++
++static int mvc_queue_push(AVPacket **q, int *n, AVPacket *pkt)
++{
++    AVPacket *p = av_packet_alloc();
++    if (!p)
++        return AVERROR(ENOMEM);
++    if (*n == MVC_QUEUE_SIZE) {
++        av_log(NULL, AV_LOG_VERBOSE, "MVC: queue full, dropping pts %"PRId64"\n", q[0]->pts);
++        mvc_queue_remove(q, n, 0);
++    }
++    av_packet_move_ref(p, pkt);
++    q[(*n)++] = p;
++    return 0;
++}
++
++/** append a PES continuation (packet split at max_packet_size, no pts) to the previous packet */
++static int mvc_append(AVPacket *dst, const AVPacket *src)
++{
++    int old_size = dst->size;
++    int ret = av_grow_packet(dst, src->size);
++    if (ret < 0)
++        return ret;
++    memcpy(dst->data + old_size, src->data, src->size);
++    return 0;
++}
++
++static void mvc_clear(MpegTSContext *ts)
++{
++    while (ts->nb_mvc_base)
++        mvc_queue_remove(ts->mvc_base, &ts->nb_mvc_base, 0);
++    while (ts->nb_mvc_dep)
++        mvc_queue_remove(ts->mvc_dep, &ts->nb_mvc_dep, 0);
++    ts->mvc_last_ts = AV_NOPTS_VALUE;
++    ts->mvc_eof     = 0;
++}
++
++/** base + dependent view NAL units (without Blu-ray NAL 24 delimiters) */
++static int mvc_merge(AVPacket *out, const AVPacket *base, const AVPacket *dep)
++{
++    const uint8_t *p = dep->data, *end = dep->data + dep->size;
++    uint8_t *dst;
++    int ret = av_new_packet(out, base->size + dep->size);
++    if (ret < 0)
++        return ret;
++    ret = av_packet_copy_props(out, base);
++    if (ret < 0) {
++        av_packet_unref(out);
++        return ret;
++    }
++    out->stream_index = base->stream_index;
++    out->pos          = base->pos;
++    memcpy(out->data, base->data, base->size);
++    dst = out->data + base->size;
++
++    while (p < end) {
++        const uint8_t *nal = p, *next;
++        while (nal + 3 <= end && AV_RB24(nal) != 1)
++            nal++;
++        if (nal + 3 > end)
++            break;
++        next = nal + 3;
++        while (next + 3 <= end && AV_RB24(next) != 1)
++            next++;
++        if (next + 3 > end)
++            next = end;
++        if (nal + 3 < end && (nal[3] & 0x1f) != 24) {
++            memcpy(dst, nal, next - nal);
++            dst += next - nal;
++        }
++        p = next;
++    }
++    out->size = dst - out->data;
++    return 0;
++}
++
++static int mpegts_read_packet(AVFormatContext *s, AVPacket *pkt)
++{
++    MpegTSContext *ts = s->priv_data;
++    int base_idx, ret;
++
++    if (!ts->merge_mvc)
++        return mpegts_read_packet_raw(s, pkt);
++
++    while (1) {
++        base_idx = mvc_base_index(s);
++
++        /* a packet is complete once the next one of its stream has arrived
++         * (until then, continuations without pts may still be appended) */
++        if (ts->nb_mvc_base > 1 || ts->nb_mvc_base && ts->mvc_eof) {
++            AVPacket *head = ts->mvc_base[0];
++            for (int i = 0; i < ts->nb_mvc_dep - !ts->mvc_eof; i++) {
++                if (ts->mvc_dep[i]->pts == head->pts && head->pts != AV_NOPTS_VALUE) {
++                    ret = mvc_merge(pkt, head, ts->mvc_dep[i]);
++                    mvc_queue_remove(ts->mvc_dep, &ts->nb_mvc_dep, i);
++                    mvc_queue_remove(ts->mvc_base, &ts->nb_mvc_base, 0);
++                    return ret;
++                }
++            }
++            if (ts->mvc_eof || ts->nb_mvc_base > MVC_MAX_WAIT || base_idx < 0) {
++                av_log(s, AV_LOG_VERBOSE, "MVC: base view pts %"PRId64" without dependent view (%s)\n",
++                       head->pts, ts->mvc_eof ? "EOF" : base_idx < 0 ? "no MVC stream" : "timeout");
++                av_packet_move_ref(pkt, head);
++                mvc_queue_remove(ts->mvc_base, &ts->nb_mvc_base, 0);
++                return 0;
++            }
++        }
++        if (ts->mvc_eof) {
++            ts->mvc_eof = 0;   // a later call may follow a seek
++            return AVERROR_EOF;
++        }
++
++        ret = mpegts_read_packet_raw(s, pkt);
++        if (ret == AVERROR_EOF && ts->nb_mvc_base) {
++            ts->mvc_eof = 1;
++            continue;
++        }
++        if (ret < 0 || base_idx < 0 && !mvc_is_dep(s, s->streams[pkt->stream_index]))
++            return ret;
++        base_idx = mvc_base_index(s);
++
++        if (mvc_is_dep(s, s->streams[pkt->stream_index])) {
++            av_log(s, AV_LOG_DEBUG, "MVC: dep pts %"PRId64" size %d\n", pkt->pts, pkt->size);
++            if (pkt->pts == AV_NOPTS_VALUE && ts->nb_mvc_dep) {
++                ret = mvc_append(ts->mvc_dep[ts->nb_mvc_dep - 1], pkt);
++                av_packet_unref(pkt);
++            } else
++                ret = mvc_queue_push(ts->mvc_dep, &ts->nb_mvc_dep, pkt);
++            if (ret < 0)
++                return ret;
++        } else if (pkt->stream_index == base_idx && pkt->pts == AV_NOPTS_VALUE && ts->nb_mvc_base) {
++            ret = mvc_append(ts->mvc_base[ts->nb_mvc_base - 1], pkt);
++            av_packet_unref(pkt);
++            if (ret < 0)
++                return ret;
++        } else if (pkt->stream_index == base_idx) {
++            int64_t t = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
++            /* timestamp jump (seek, discontinuity): what we hold back is stale */
++            if (t != AV_NOPTS_VALUE && ts->mvc_last_ts != AV_NOPTS_VALUE &&
++                (t < ts->mvc_last_ts - 90000 || t > ts->mvc_last_ts + 10 * 90000)) {
++                while (ts->nb_mvc_base)
++                    mvc_queue_remove(ts->mvc_base, &ts->nb_mvc_base, 0);
++                for (int i = ts->nb_mvc_dep - 1; i >= 0; i--)
++                    if (ts->mvc_dep[i]->pts == AV_NOPTS_VALUE ||
++                        FFABS(ts->mvc_dep[i]->pts - t) > 20 * 90000)
++                        mvc_queue_remove(ts->mvc_dep, &ts->nb_mvc_dep, i);
++            }
++            if (t != AV_NOPTS_VALUE)
++                ts->mvc_last_ts = t;
++            ret = mvc_queue_push(ts->mvc_base, &ts->nb_mvc_base, pkt);
++            if (ret < 0)
++                return ret;
++        } else {
++            return 0;   // audio, subtitles, ...: pass through
++        }
++    }
++}
++
+ static void mpegts_free(MpegTSContext *ts)
+ {
+     int i;
+ 
+     clear_programs(ts);
++    mvc_clear(ts);
+ 
+     for (i = 0; i < FF_ARRAY_ELEMS(ts->pools); i++)
+         av_buffer_pool_uninit(&ts->pools[i]);
+@@ -3819,6 +4034,7 @@ static int64_t mpegts_get_dts(AVFormatContext *s, int stream_index,
+     int pos47 = ts->pos47_full % ts->raw_packet_size;
+     pos = ((*ppos  + ts->raw_packet_size - 1 - pos47) / ts->raw_packet_size) * ts->raw_packet_size + pos47;
+     ff_read_frame_flush(s);
++    mvc_clear(ts);
+     if (avio_seek(s->pb, pos, SEEK_SET) < 0)
+         return AV_NOPTS_VALUE;
+     pkt = av_packet_alloc();

@@ -1,0 +1,13 @@
+# Filmmaterial (urheberrechtlich geschützt) – nie committen
+sample/
+*.m2ts
+*.264
+*.yuv
+*.mkv
+*.png
+# Fremdquellen / Build
+ffmpeg/
+mvcdump
+*.o
+prefix/
+__pycache__/
